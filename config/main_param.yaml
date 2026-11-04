@@ -1,7 +1,33 @@
 launch:
   ros__parameters:
-    joy: false
+    joy: true
     planner: false
+    usb_cam: true
+    # 露出の自動調整ノード(camera_auto_exposure)を起動するか。usb_cam が true のときだけ効く。
+    # false にすると v4l2_camera セクションの固定値のままになる。
+    auto_exposure: true
+    # 使用するカメラを名前で指定する(部分一致)。icart_drive.launch.py が起動時に
+    # /sys/class/video4linux を引いて実体の /dev/videoN に解決し、下の
+    # v4l2_camera.video_device を上書きする。USBの再列挙で番号が変わっても追従するので、
+    # 通常ここだけ見ればよい。
+    # `cat /sys/class/video4linux/video*/name` で候補を確認できる。
+    # リストにすると上から順に探し、最初に見つかったカメラを使う。
+    # 内蔵カメラ("HD Webcam")は誤って掴まないよう、ここには入れないこと。
+    camera_name_match:
+      - "FHD Camera Microphone"
+      - "VGA USB Camera"
+
+    # カメラのデバイスパス。これが実在すればそのまま使われ、無ければ上の
+    # camera_name_match から実体の /dev/videoN が起動時に解決される。
+    #
+    # ここ(launch セクション)に置いているのは意図的。v4l2_camera セクション側に
+    # video_device を書くと、launch からの上書き(launch_ros は `/**:` ワイルドカードで
+    # 書き出す)よりノード名指定の方が優先されてしまい、上書きが効かない。
+    #
+    # 固定シンボリックリンクの作り方(推奨):
+    #   sudo cp 99-ornebox-cam.rules /etc/udev/rules.d/
+    #   sudo udevadm control --reload-rules && sudo udevadm trigger
+    camera_device: "/dev/sensors/ornebox-cam"
 
 /**:
   ros__parameters:
@@ -15,3 +41,116 @@ launch:
 icart_driver:
   ros__parameters:
     interval_ms: 100
+
+# カメラドライバは ros-humble-v4l2-camera を使う。
+# 以前は usb_cam(0.8.1)を使っていたが、このカメラで次の2つの問題があり乗り換えた:
+#   1. pixel_format に yuyv / yuyv2rgb を指定すると起動直後に
+#      `terminate called after throwing an instance of 'char*'` で abort する
+#      (デバイスは YUYV 640x480 30Hz に対応しているのに落ちる)。未指定だと
+#      ノード既定値が yuyv なので必ず落ちた。
+#   2. mjpeg2rgb にすると単独起動では /image_raw が出るのに、launch 経由だと
+#      raw が advertise されず /image_raw/compressed しか出ない現象があった
+#      (ros2 node info で確認)。ただしこの観測時、別の launch のプロセスが残って
+#      /dev/videoN を掴み合っていたことが後で分かったため、usb_cam 自身の問題か
+#      どうかは確定していない。
+#   3. 決定的な差: usb_cam の available_devices() (usb_cam/utils.hpp) は
+#      /sys/class/video4linux/* を走査して uevent の DEVNAME から実体の /dev/videoN を
+#      組み立て、それとの一致でデバイス文字列を検証する。そのため「あらゆる
+#      シンボリックリンクが弾かれる」。このPCはUSB再列挙で番号が実行中に変わるので、
+#      udev の固定名を使えないのは致命的だった。
+#      v4l2_camera はシンボリックリンクをそのまま open するので固定名が使える。
+# v4l2_camera は /image_raw を安定して出し、v4l2 のコントロールをそのまま
+# ROS パラメータとして露出するので設定しやすい。
+v4l2_camera:
+  ros__parameters:
+    # video_device はここには書かない。上の launch.camera_device を使うこと。
+    # (理由: ノード名セクションの値は launch からの `/**:` 上書きより優先されるため、
+    #  ここに書くと起動時の自動解決が効かなくなる)
+
+    # 【変更注意】v4l2_camera は MJPG のデコードに未対応
+    # (`Current pixel format is not supported yet: MJPG` の警告が出て画像が壊れる)。
+    # このカメラで使えるのは YUYV。640x480 なら 30fps 出る。
+    # ただし YUYV は非圧縮なので MJPG よりUSB帯域を大きく食う(約18MB/s)。
+    # このPCはUSBハブが不安定なので、再列挙が増えるようなら解像度を落とすこと。
+    pixel_format: "YUYV"
+    image_size: [640, 480]
+
+    # 下流(navigation.py)が rgb8 を前提にしているため明示する。
+    # YUYV -> rgb8 の変換はCPUで行われる(起動時に conversion の警告が出るのは正常)。
+    output_encoding: "rgb8"
+
+    # 【重要】image_transport が生やすトランスポートを raw と compressed だけに絞る。
+    # 既定では compressedDepth と theora も advertise されるが、
+    #   - compressedDepth は深度画像専用で、rgb8 を渡されると1フレームごとに
+    #       `Compression requires single-channel 32bit-floating point or 16bit raw
+    #        depth images (input format is: rgb8)`
+    #     というエラーを吐く。image_transport のプラグインは購読者が付いた時だけ
+    #     動くので、rqt/rviz が繋がった瞬間に30Hzでエラーを吐き始め、その負荷で
+    #     /image_raw の publish が止まる。
+    #   - theora もこの用途では不要で、購読されるとCPUを無駄に食う。
+    # このPCはCPU/GPUに余裕が無いので、要らないものは最初から advertise しない。
+    image_raw:
+      enable_pub_plugins:
+        - "image_transport/raw"
+        - "image_transport/compressed"
+
+    # 以下は v4l2 のコントロールがそのままパラメータになっているもの。
+    # 使えるキーの一覧は `ros2 param list /v4l2_camera` で確認できる
+    # (VGA USB Camera の場合: brightness / contrast / saturation / sharpness / gamma /
+    #  hue / gain / exposure_auto / exposure_absolute / exposure_auto_priority /
+    #  white_balance_temperature_auto / white_balance_temperature / power_line_frequency。
+    #  backlight_compensation は無い)。
+
+    # 【重要】露出は手動で固定する。
+    # 自動露出(exposure_auto: 3)のままだと、屋外で空が画面上半分に入ると次の2つが起きる:
+    #   1. 点滅: AE が2倍違う2つの露出値の間を往復し、明るいフレーム2枚・暗いフレーム2枚が
+    #      交互に出る(12.5Hz)。暗い側では路面の輝度がちょうど半分になる。
+    #      2026-10-04 のバッグでは走行時間の62%、10-03 のバッグでも43%で起きていた。
+    #      ロボットが動いているときに出やすい。
+    #   2. 逆光: AE が空に合わせて露出を約3まで絞るので、路面が輝度10前後まで沈む。
+    # exposure_absolute の単位は 100µs(15 = 1.5ms)。範囲は 1〜5000。
+    # 2026-10-04 の曇天・屋外で掃引した結果(路面=画面下1/3):
+    #   3: 路面が真っ暗(AE と同等) / 8: やや暗い / 15: 路面の質感・白線・植え込みが見える
+    #   20: 白線と空の境目が飛び始める / 50 以上: 路面まで白飛び
+    # ただし同じ日の別の場所(明るい曇天、開けた駐車場)では 15 だと路面が輝度150〜170で
+    # 白っぽくなったので 8 にした(路面100〜135)。空は曇天だとどの値でも白飛びする。
+    # さらに白い建物と空の区別がつかなかったため 4 にした。
+    # 【注意】このカメラの手動露出は 4 が下限。1〜4 は画像が全く同じになる
+    # (AE は内部でもっと短い露出を使えるが、手動では指定できない)。
+    # それ以上暗くするには、下の brightness を負にする。v4l2 の画像処理は 8bit に
+    # 丸める前にかかっているらしく、brightness を下げると白飛びしていた空に階調が戻る
+    # (exp 4 のみ: 白飛び37% → brightness -48: 0%、雲の濃淡と建物の輪郭が出る)。
+    # 走行中に `ros2 param set /v4l2_camera exposure_absolute <値>` などで変えて
+    # rqt_image_view で確かめられる。
+    exposure_auto: 1        # 1 = Manual Mode(3 = Aperture Priority = 自動)
+    exposure_absolute: 4
+    brightness: -48         # 既定 0、範囲 -64〜64
+    contrast: 32            # 既定 32(24 に下げると空は飛ばないが全体が眠くなる)
+    # brightness を下げると逆光で路面が沈む(下端で輝度50前後)ので、gamma で暗部だけ
+    # 持ち上げる。このカメラは gamma を上げるほど暗部が明るくなり、明部はほぼ動かない
+    # (gamma 100 → 180: 路面 48〜105 → 106〜130、空 198 → 208、白飛び 0% のまま)。
+    gamma: 180              # 既定 100、範囲 72〜500
+    gain: 0                 # 露出と一緒に固定する(このカメラは gain の自動制御は無い)
+
+# 露出の自動調整(scripts/camera_auto_exposure.py)。launch.auto_exposure: true で起動する。
+# 上の v4l2_camera の exposure_absolute / gain は起動直後の初期値になり、
+# その後はこのノードが路面の明るさを見て書き換える。brightness / contrast / gamma は動かさない。
+# 今の露出と gain は /camera_auto_exposure/exposure と /gain に出るので、バッグに入れておくとよい。
+camera_auto_exposure:
+  ros__parameters:
+    # 路面(画面の下側中央)の目標輝度と不感帯。屋外の路面は露出4で輝度70〜90なので、
+    # この範囲に入れておくと屋外では露出4のまま動かず、屋根の下でだけ明るくなる。
+    target_brightness: 80.0
+    deadband: 12.0
+    # 露出は 4(下限) 〜 400(25Hz を保てる上限。600 で 21Hz に落ちる)。
+    exposure_min: 4
+    exposure_max: 400
+    # 露出が上限に達してもまだ暗いときだけ gain を上げる(ノイズが増えるので上限を抑える)。
+    gain_max: 50
+    # 露出が下限(4)でもまだ明るいとき(晴天の屋外)は gamma → brightness の順に下げる。
+    # 2026-10-17 晴天のバッグで、白飛びしている間は露出4に張り付いて路面が輝度150〜210だった。
+    # nominal は上の v4l2_camera の gamma / brightness と同じ値にすること(暗い所ではこの値に戻す)。
+    gamma_nominal: 180
+    gamma_min: 100
+    brightness_nominal: -48
+    brightness_min: -64

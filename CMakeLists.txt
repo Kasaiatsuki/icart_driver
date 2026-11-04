@@ -30,6 +30,18 @@ if(BUILD_TESTING)
   ament_lint_auto_find_test_dependencies()
 endif()
 
+install(
+  DIRECTORY scripts/
+  DESTINATION share/${PROJECT_NAME}/scripts
+  USE_SOURCE_PERMISSIONS
+)
+
+# 露出の自動調整ノード(Python)。理由は scripts/camera_auto_exposure.py の先頭を参照。
+install(
+  PROGRAMS scripts/camera_auto_exposure.py
+  DESTINATION lib/${PROJECT_NAME}
+)
+
 ament_auto_package(
-  INSTALL_TO_SHARE launch config scripts
+  INSTALL_TO_SHARE launch config
 )
