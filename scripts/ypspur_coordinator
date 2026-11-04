@@ -2,18 +2,19 @@
 
 # Author : Daiki Maekawa
 
-ypspur-coordinator -p $1 -d /dev/sensors/icart-mini &
+ypspur-coordinator -p $1 -d /dev/sensors/icart-mini --verbose &
+pid=$!
 echo "robot parameters [$1] loaded"
 
 while true
 do
-isAlive=`ps -ef | grep " ypspur-coordinator " | \
-grep -v grep | wc -l`
-if [ $isAlive = 1 ]; then
+if kill -0 "$pid" 2>/dev/null; then
 : #pass
 else
 echo "ypspur restart"
-ypspur-coordinator -p $1 -d /dev/sensors/icart-mini &
+sleep 1
+ypspur-coordinator -p $1 -d /dev/sensors/icart-mini --verbose &
+pid=$!
 fi
 sleep 1
 done
