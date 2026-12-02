@@ -71,6 +71,12 @@ class CameraAutoExposure(Node):
         # 空は測らない。屋外では露出が下限に張り付いていて空を守る余地が無く、
         # 屋根の端では外の空に引っ張られて路面を明るくできなくなるため。
         self.roi = p('road_roi', [0.55, 0.90, 0.20, 0.80]).value      # top, bottom, left, right
+        # 明るすぎるのに一番暗い設定に張り付いているとき，この秒数おきに今の値をカメラへ送り直す。0 で無効。
+        # 2026-11-29 のつくば: USB の再列挙などでカメラ本体の露出が既定の 156 に戻ったが，このノードは
+        # v4l2_camera のパラメータ(4 のまま)を信じて「変わる値だけ送る」ので露出を送らず，
+        # gamma / brightness を下限まで下げたまま何も送らなくなり，数分〜十数分白飛びし続けた。
+        self.resend_sec = p('resend_sec', 5.0).value
+        self.last_resend = None
         self.exposure = self.exp_min
         self.gain = 0
         self.gamma = self.gamma_nominal
@@ -149,6 +155,8 @@ class CameraAutoExposure(Node):
         step = max(-self.max_step, min(self.max_step, step))
         target = self.from_stops(self.to_stops(*self.state()) + step)
         if target == self.state():
+            if err < 0:
+                self.resend_if_due()  # 明るすぎるのにこれ以上暗くできない → カメラ本体の値を疑って送り直す
             return
         self.get_logger().debug(
             f'road {road:.0f} -> exposure {target[0]} gain {target[1]} '
@@ -168,6 +176,26 @@ class CameraAutoExposure(Node):
                 type=ParameterType.PARAMETER_INTEGER, integer_value=value)))
         self.pending = self.cli.call_async(req)
         self.pending.add_done_callback(lambda f: self.on_applied(f, target))
+
+    def resend_if_due(self):
+        """今の値(露出・gain・gamma・brightness)と手動露出(exposure_auto=1)を，変わっていなくても送り直す"""
+        if self.resend_sec <= 0 or not self.cli.service_is_ready():
+            return
+        now = self.get_clock().now().nanoseconds * 1e-9
+        if self.last_resend is not None and now - self.last_resend < self.resend_sec:
+            return
+        self.last_resend = now
+        req = SetParameters.Request()
+        values = (('exposure_auto', 1),) + tuple(zip(
+            ('exposure_absolute', 'gain', 'gamma', 'brightness'), self.state()))
+        for name, value in values:
+            req.parameters.append(Parameter(name=name, value=ParameterValue(
+                type=ParameterType.PARAMETER_INTEGER, integer_value=int(value))))
+        self.get_logger().warn(
+            f'明るすぎるのに一番暗い設定のまま: カメラへ送り直す exposure {self.exposure} gain {self.gain} '
+            f'gamma {self.gamma} brightness {self.brightness}')
+        self.pending = self.cli.call_async(req)
+        self.pending.add_done_callback(lambda f: self.on_applied(f, self.state()))
 
     def on_applied(self, future, target):
         self.pending = None
